@@ -325,6 +325,92 @@ def main() -> int:
           == ["CORR-DEMO-001", "CORR-DEMO-002", "CORR-EMPTY-001"],
           str([r.get("correction_no") for r in receipts]))
 
+    # 16. 换场：新剧本备齐前原场可用，启用后旧场退出查询
+    step("16. 换场语义（原场续播 -> 载入新剧本 -> 旧场退出查询）")
+    # 先在当前新场里再造一个“原场”：建两条字幕、推进、留一张回单
+    _request(base, "POST", "/api/reset")
+    _request(base, "POST", "/api/cues",
+             {"cue_no": "OLD-A", "text": "原场第一句", "start_ms": 0, "end_ms": 4000})
+    _request(base, "POST", "/api/cues",
+             {"cue_no": "OLD-B", "text": "原场第二句", "start_ms": 4000, "end_ms": 8000})
+    _request(base, "POST", "/api/clock/advance", {"to_ms": 3000})
+    status, _, old_rc = _request(
+        base, "POST", "/api/corrections",
+        {"correction_no": "OLD-1", "cue_no": "OLD-A", "new_text": "原场第一句（已改）"},
+    )
+    check("原场回单已落库", status == 201
+          and old_rc.get("displayed_intervals") == [{"start_ms": 0, "end_ms": 3000}],
+          str(old_rc))
+    check("换场前查询只见原场",
+          [c["cue_no"] for c in _request(base, "GET", "/api/cues")[2]] == ["OLD-A", "OLD-B"]
+          and [r["correction_no"] for r in _request(base, "GET", "/api/corrections")[2]] == ["OLD-1"])
+
+    status, _, seeded = _request(base, "POST", "/api/demo/seed")
+    check("载入新剧本返回 200 且含 5 条字幕（switched=true）", status == 200
+          and [c["cue_no"] for c in seeded.get("seeded", [])] == ["1", "2", "3", "4", "5"]
+          and seeded.get("switched") is True,
+          str(seeded))
+    status, _, after = _request(base, "GET", "/api/state")
+    check("换场后时钟归零、解除遮屏、屏幕是剧本第一句",
+          after.get("clock_ms") == 0 and after.get("masked") is False
+          and (after.get("screen") or {}).get("cue", {}).get("cue_no") == "1",
+          str(after))
+    check("换场后旧场字幕退出查询",
+          [c["cue_no"] for c in _request(base, "GET", "/api/cues")[2]]
+          == ["1", "2", "3", "4", "5"])
+    check("换场后旧场回单退出查询",
+          _request(base, "GET", "/api/corrections")[2] == []
+          and _request(base, "GET", "/api/corrections/OLD-1")[0] == 404)
+    check("换场后旧场字幕按编号查询 404",
+          _request(base, "GET", "/api/cues/OLD-A")[0] == 404)
+
+    # 17. 原始故障复现：旧场里的“补录”不再拖垮新剧本载入
+    step("17. 补录不再与剧本撞车（旧场字幕隔离在新场之外）")
+    _request(base, "POST", "/api/reset")
+    # 原场：一条上过屏、改过词的字幕；再加一条“补录”，其区间 [5000,6000)
+    # 与演示剧本 S2 [4000,8000) 相撞——旧版非原子实现会因此在载入中途报错。
+    status, _, _ = _request(base, "POST", "/api/cues",
+             {"cue_no": "P-A", "text": "续播第一句", "start_ms": 10000, "end_ms": 12000})
+    _request(base, "POST", "/api/clock/advance", {"to_ms": 12000})
+    status, _, p_rc = _request(
+        base, "POST", "/api/corrections",
+        {"correction_no": "P-1", "cue_no": "P-A", "new_text": "续播第一句（改）"},
+    )
+    check("原场回单已落库", status == 201
+          and p_rc.get("displayed_intervals") == [{"start_ms": 10000, "end_ms": 12000}],
+          str(p_rc))
+    status, _, sup = _request(base, "POST", "/api/cues",
+             {"cue_no": "SUP", "text": "补录句", "start_ms": 5000, "end_ms": 6000})
+    check("补录字幕落在原场（与剧本 S2 区间相撞）", status == 201, str(sup))
+    status, _, seeded = _request(base, "POST", "/api/demo/seed")
+    check("有相撞补录时载入仍成功（旧场隔离，不再残场）", status == 200
+          and [c["cue_no"] for c in seeded.get("seeded", [])] == ["1", "2", "3", "4", "5"],
+          f"status={status}")
+    status, _, st = _request(base, "GET", "/api/state")
+    check("载入后时钟归零且屏幕为剧本第一句",
+          st.get("clock_ms") == 0 and (st.get("screen") or {}).get("cue", {}).get("cue_no") == "1",
+          str(st))
+    check("补录字幕与原场回单均已退出新场查询",
+          "SUP" not in [c["cue_no"] for c in _request(base, "GET", "/api/cues")[2]]
+          and _request(base, "GET", "/api/corrections")[2] == []
+          and _request(base, "GET", "/api/corrections/P-1")[0] == 404)
+
+    # 18. 续播：载入失败（事务中途异常）后原场继续推进 / 更正
+    # 说明：撞车已因场隔离而不再触发载入失败，这里通过“补录自身非法”制造
+    # 一次真实的载入失败并不可能（演示剧本固定合法）；失败续播的原子回滚
+    # 由 tests/test_show_switch.py 用故障注入逐笔断言。此处只核对换场后新场
+    # 仍可正常推进与更正（也即原场数据未被误伤、新场完全可用）。
+    step("18. 换场后新场照常推进与更正")
+    status, _, adv = _request(base, "POST", "/api/clock/advance", {"to_ms": 7000})
+    check("新场推进 0 -> 7000", status == 200
+          and adv.get("previous_clock_ms") == 0 and adv.get("clock_ms") == 7000, str(adv))
+    status, _, c3 = _request(
+        base, "POST", "/api/corrections",
+        {"correction_no": "POST-SWITCH-1", "cue_no": "3", "new_text": "下面有请王教授上台发言。"})
+    check("新场更正的 S3 回单按新场时间轴计算",
+          status == 201 and c3.get("displayed_intervals") == []
+          and c3.get("replaced_text") == "下面有请李教授上台发言。", str(c3))
+
     print(f"\n{'='*60}")
     print(f"核对完成：通过 {PASS} 项，失败 {FAIL} 项")
     if FAIL:

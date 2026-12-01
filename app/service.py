@@ -1,7 +1,19 @@
 """业务操作：建条、推进、遮屏、恢复、更正（含幂等回单）、查询与演示种子。
 
-所有写操作通过 ``write_tx`` 串行化并在单个 SQLite 事务内完成；
-更正时“新版本 + 回单 + 回单区间 + 操作日志”一起提交。
+所有写操作通过 ``write_tx`` 串行化并在单个 SQLite 事务内完成；只读接口用
+``read_tx`` 的 ``BEGIN`` 快照，一次请求只会看到“完整的原场”或“完整的新场”。
+
+换场（``POST /api/demo/seed``）的原子性：
+
+1. 在**同一个** ``BEGIN IMMEDIATE`` 事务里新建 ``show(state='loading')``、
+   把五条演示字幕及其 ``cue_create`` 事件写入**新场**、随后把旧场转
+   ``archived``、把 ``runtime_state`` 切到新场（时钟 0、解除遮屏）；
+2. 五条字幕备齐之前（事务未提交），并发的推进 / 更正 / 回单查询只会看到原场；
+3. 任何一步失败（例如补录字幕与演示剧本某句区间相撞）→ **整个事务回滚**：
+   新场与半成品字幕全部消失，原场仍是 active 场，时钟、遮屏、已落库的
+   推进 / 更正 / 回单原样保留，可以继续播；
+4. 提交成功则新场同时启用：屏幕上立刻是剧本第一句、时钟归零、旧场字幕与
+   回单退出所有查询（仍以 archived 场完整留在库中）。
 """
 from __future__ import annotations
 
@@ -33,8 +45,35 @@ def write_tx():
             conn.close()
 
 
+@contextmanager
+def read_tx():
+    """只读快照事务：同一请求内的多次查询看到同一版本的数据。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
+
+
 def _state(conn: sqlite3.Connection) -> sqlite3.Row:
     return conn.execute("SELECT * FROM runtime_state WHERE id = 1").fetchone()
+
+
+def _active_show(conn: sqlite3.Connection) -> sqlite3.Row:
+    state = _state(conn)
+    show = conn.execute(
+        "SELECT * FROM show WHERE id = ?", (int(state["active_show_id"] or 0),)
+    ).fetchone()
+    if show is None:
+        raise HTTPException(status_code=500, detail="数据库缺少 active 场")
+    return show
+
+
+def _next_show_no(conn: sqlite3.Connection) -> int:
+    return int(
+        conn.execute("SELECT COALESCE(MAX(show_no), 0) + 1 AS n FROM show").fetchone()["n"]
+    )
 
 
 def _cue_out(conn: sqlite3.Connection, cue: sqlite3.Row) -> dict:
@@ -65,94 +104,108 @@ def _cue_out(conn: sqlite3.Connection, cue: sqlite3.Row) -> dict:
 
 
 def list_cues() -> list[dict]:
-    conn = connect()
-    try:
-        cues = conn.execute("SELECT * FROM cue ORDER BY start_ms, id").fetchall()
+    with read_tx() as conn:
+        show = _active_show(conn)
+        cues = conn.execute(
+            "SELECT * FROM cue WHERE show_id = ? ORDER BY start_ms, id",
+            (show["id"],),
+        ).fetchall()
         return [_cue_out(conn, c) for c in cues]
-    finally:
-        conn.close()
 
 
 def get_cue(cue_no: str) -> dict:
-    conn = connect()
-    try:
-        cue = conn.execute("SELECT * FROM cue WHERE cue_no = ?", (cue_no,)).fetchone()
+    with read_tx() as conn:
+        show = _active_show(conn)
+        cue = conn.execute(
+            "SELECT * FROM cue WHERE show_id = ? AND cue_no = ?",
+            (show["id"], cue_no),
+        ).fetchone()
         if cue is None:
             raise HTTPException(status_code=404, detail=f"字幕编号不存在: {cue_no}")
         return _cue_out(conn, cue)
-    finally:
-        conn.close()
+
+
+def _insert_cue(
+    conn: sqlite3.Connection, show_id: int, req: CueCreate, *, reserve: bool
+) -> sqlite3.Row:
+    """在指定场内插入一条字幕及其第 0 版；``reserve=False`` 供载入事务内部使用。"""
+    cue_no = (req.cue_no or "").strip()
+    if not cue_no:
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM cue WHERE show_id = ?", (show_id,)
+        ).fetchone()["c"]
+        cue_no = f"C{count + 1}"
+        while conn.execute(
+            "SELECT 1 FROM cue WHERE show_id = ? AND cue_no = ?", (show_id, cue_no)
+        ).fetchone():
+            cue_no = f"C-{uuid4().hex[:8]}"
+    elif conn.execute(
+        "SELECT 1 FROM cue WHERE show_id = ? AND cue_no = ?", (show_id, cue_no)
+    ).fetchone():
+        raise HTTPException(status_code=409, detail=f"字幕编号已存在: {cue_no}")
+
+    overlap = conn.execute(
+        "SELECT cue_no, start_ms, end_ms FROM cue "
+        "WHERE show_id = ? AND start_ms < ? AND end_ms > ? LIMIT 1",
+        (show_id, req.end_ms, req.start_ms),
+    ).fetchone()
+    if overlap is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"区间与字幕 {overlap['cue_no']} "
+                f"[{overlap['start_ms']}, {overlap['end_ms']}) 重叠；"
+                "各条字幕区间必须互不重叠"
+            ),
+        )
+
+    clock = int(_state(conn)["clock_ms"]) if reserve else 0
+    seq = conn.execute(
+        "INSERT INTO op_event (show_id, kind, clock_ms, detail) VALUES (?, 'cue_create', ?, ?)",
+        (
+            show_id,
+            clock,
+            json.dumps(
+                {
+                    "cue_no": cue_no,
+                    "text": req.text,
+                    "start_ms": req.start_ms,
+                    "end_ms": req.end_ms,
+                },
+                ensure_ascii=False,
+            ),
+        ),
+    ).lastrowid
+
+    cue_id = conn.execute(
+        "INSERT INTO cue (show_id, cue_no, text, start_ms, end_ms, created_seq) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (show_id, cue_no, req.text, req.start_ms, req.end_ms, seq),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO cue_version (cue_id, version_no, text, correction_no, seq) "
+        "VALUES (?, 0, ?, NULL, ?)",
+        (cue_id, req.text, seq),
+    )
+    if reserve:
+        conn.execute("UPDATE runtime_state SET updated_seq = ? WHERE id = 1", (seq,))
+    return conn.execute("SELECT * FROM cue WHERE id = ?", (cue_id,)).fetchone()
 
 
 def create_cue(req: CueCreate) -> dict:
     with write_tx() as conn:
-        cue_no = (req.cue_no or "").strip()
-        if not cue_no:
-            count = conn.execute("SELECT COUNT(*) AS c FROM cue").fetchone()["c"]
-            cue_no = f"C{count + 1}"
-            while conn.execute(
-                "SELECT 1 FROM cue WHERE cue_no = ?", (cue_no,)
-            ).fetchone():
-                cue_no = f"C-{uuid4().hex[:8]}"
-        elif conn.execute("SELECT 1 FROM cue WHERE cue_no = ?", (cue_no,)).fetchone():
-            raise HTTPException(status_code=409, detail=f"字幕编号已存在: {cue_no}")
-
-        overlap = conn.execute(
-            "SELECT cue_no, start_ms, end_ms FROM cue "
-            "WHERE start_ms < ? AND end_ms > ? LIMIT 1",
-            (req.end_ms, req.start_ms),
-        ).fetchone()
-        if overlap is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"区间与字幕 {overlap['cue_no']} "
-                    f"[{overlap['start_ms']}, {overlap['end_ms']}) 重叠；"
-                    "各条字幕区间必须互不重叠"
-                ),
-            )
-
-        state = _state(conn)
-        seq = conn.execute(
-            "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('cue_create', ?, ?)",
-            (
-                state["clock_ms"],
-                json.dumps(
-                    {
-                        "cue_no": cue_no,
-                        "text": req.text,
-                        "start_ms": req.start_ms,
-                        "end_ms": req.end_ms,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
-        ).lastrowid
-
-        cue_id = conn.execute(
-            "INSERT INTO cue (cue_no, text, start_ms, end_ms, created_seq) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (cue_no, req.text, req.start_ms, req.end_ms, seq),
-        ).lastrowid
-        conn.execute(
-            "INSERT INTO cue_version (cue_id, version_no, text, correction_no, seq) "
-            "VALUES (?, 0, ?, NULL, ?)",
-            (cue_id, req.text, seq),
-        )
-        conn.execute(
-            "UPDATE runtime_state SET updated_seq = ? WHERE id = 1", (seq,)
-        )
-
-        cue = conn.execute("SELECT * FROM cue WHERE id = ?", (cue_id,)).fetchone()
+        show = _active_show(conn)
+        cue = _insert_cue(conn, int(show["id"]), req, reserve=True)
         return _cue_out(conn, cue)
 
 
 def _crossed_cues(
-    conn: sqlite3.Connection, old_ms: int, new_ms: int, masked: bool
+    conn: sqlite3.Connection, show_id: int, old_ms: int, new_ms: int, masked: bool
 ) -> list[dict]:
     rows = conn.execute(
-        "SELECT * FROM cue WHERE start_ms < ? AND end_ms > ? ORDER BY start_ms",
-        (new_ms, old_ms),
+        "SELECT * FROM cue WHERE show_id = ? AND start_ms < ? AND end_ms > ? "
+        "ORDER BY start_ms",
+        (show_id, new_ms, old_ms),
     ).fetchall()
     result = []
     for cue in rows:
@@ -178,6 +231,7 @@ def _crossed_cues(
 
 def advance_clock(to_ms: int) -> dict:
     with write_tx() as conn:
+        show = _active_show(conn)
         state = _state(conn)
         old_ms = int(state["clock_ms"])
         if to_ms < old_ms:
@@ -196,8 +250,10 @@ def advance_clock(to_ms: int) -> dict:
             }
 
         seq = conn.execute(
-            "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('advance', ?, ?)",
+            "INSERT INTO op_event (show_id, kind, clock_ms, detail) "
+            "VALUES (?, 'advance', ?, ?)",
             (
+                show["id"],
                 to_ms,
                 json.dumps({"from_ms": old_ms, "to_ms": to_ms}, ensure_ascii=False),
             ),
@@ -206,7 +262,9 @@ def advance_clock(to_ms: int) -> dict:
             "UPDATE runtime_state SET clock_ms = ?, updated_seq = ? WHERE id = 1",
             (to_ms, seq),
         )
-        crossed = _crossed_cues(conn, old_ms, to_ms, bool(state["masked"]))
+        crossed = _crossed_cues(
+            conn, int(show["id"]), old_ms, to_ms, bool(state["masked"])
+        )
         return {
             "clock_ms": to_ms,
             "previous_clock_ms": old_ms,
@@ -218,12 +276,14 @@ def advance_clock(to_ms: int) -> dict:
 
 def mask_screen() -> dict:
     with write_tx() as conn:
+        show = _active_show(conn)
         state = _state(conn)
         clock = int(state["clock_ms"])
         if bool(state["masked"]):
             open_mask = conn.execute(
-                "SELECT start_ms FROM mask_interval WHERE end_ms IS NULL "
-                "ORDER BY id DESC LIMIT 1"
+                "SELECT start_ms FROM mask_interval "
+                "WHERE show_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1",
+                (show["id"],),
             ).fetchone()
             return {
                 "action": "already_masked",
@@ -234,12 +294,13 @@ def mask_screen() -> dict:
             }
 
         seq = conn.execute(
-            "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('mask', ?, '{}')",
-            (clock,),
+            "INSERT INTO op_event (show_id, kind, clock_ms, detail) "
+            "VALUES (?, 'mask', ?, '{}')",
+            (show["id"], clock),
         ).lastrowid
         conn.execute(
-            "INSERT INTO mask_interval (start_seq, start_ms) VALUES (?, ?)",
-            (seq, clock),
+            "INSERT INTO mask_interval (show_id, start_seq, start_ms) VALUES (?, ?, ?)",
+            (show["id"], seq, clock),
         )
         conn.execute(
             "UPDATE runtime_state SET masked = 1, updated_seq = ? WHERE id = 1",
@@ -256,6 +317,7 @@ def mask_screen() -> dict:
 
 def recover_screen() -> dict:
     with write_tx() as conn:
+        show = _active_show(conn)
         state = _state(conn)
         clock = int(state["clock_ms"])
         if not bool(state["masked"]):
@@ -268,23 +330,27 @@ def recover_screen() -> dict:
                 "screen": {
                     "clock_ms": clock,
                     "masked": False,
-                    "cue": timeline.current_screen(conn, clock, False),
+                    "cue": timeline.current_screen(
+                        conn, int(show["id"]), clock, False
+                    ),
                 },
             }
 
         seq = conn.execute(
-            "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('recover', ?, '{}')",
-            (clock,),
+            "INSERT INTO op_event (show_id, kind, clock_ms, detail) "
+            "VALUES (?, 'recover', ?, '{}')",
+            (show["id"], clock),
         ).lastrowid
         conn.execute(
-            "UPDATE mask_interval SET end_ms = ?, end_seq = ? WHERE end_ms IS NULL",
-            (clock, seq),
+            "UPDATE mask_interval SET end_ms = ?, end_seq = ? "
+            "WHERE show_id = ? AND end_ms IS NULL",
+            (clock, seq, show["id"]),
         )
         conn.execute(
             "UPDATE runtime_state SET masked = 0, updated_seq = ? WHERE id = 1",
             (seq,),
         )
-        screen_cue = timeline.current_screen(conn, clock, False)
+        screen_cue = timeline.current_screen(conn, int(show["id"]), clock, False)
         return {
             "action": "recover",
             "changed": True,
@@ -301,8 +367,12 @@ def create_correction(req: CorrectionRequest) -> dict:
     new_text = req.new_text
 
     with write_tx() as conn:
+        show = _active_show(conn)
+        show_id = int(show["id"])
+
         existing = conn.execute(
-            "SELECT * FROM correction WHERE correction_no = ?", (correction_no,)
+            "SELECT * FROM correction WHERE show_id = ? AND correction_no = ?",
+            (show_id, correction_no),
         ).fetchone()
         if existing is not None:
             # 幂等：同一更正号重报“原请求” → 原回单；内容不一致 → 409。
@@ -319,7 +389,9 @@ def create_correction(req: CorrectionRequest) -> dict:
             receipt["replayed"] = True
             return receipt
 
-        cue = conn.execute("SELECT * FROM cue WHERE cue_no = ?", (cue_no,)).fetchone()
+        cue = conn.execute(
+            "SELECT * FROM cue WHERE show_id = ? AND cue_no = ?", (show_id, cue_no)
+        ).fetchone()
         if cue is None:
             raise HTTPException(
                 status_code=404, detail=f"字幕编号不存在: {cue_no}"
@@ -335,8 +407,10 @@ def create_correction(req: CorrectionRequest) -> dict:
 
         # 先落更正事件拿到全局顺序号；回单重建以该 seq 为边界。
         seq = conn.execute(
-            "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('correct', ?, ?)",
+            "INSERT INTO op_event (show_id, kind, clock_ms, detail) "
+            "VALUES (?, 'correct', ?, ?)",
             (
+                show_id,
                 clock,
                 json.dumps(
                     {
@@ -353,7 +427,7 @@ def create_correction(req: CorrectionRequest) -> dict:
         ).lastrowid
 
         intervals = timeline.displayed_intervals_for_version(
-            conn, cue_no, int(replaced["version_no"]), int(seq)
+            conn, show_id, cue_no, int(replaced["version_no"]), int(seq)
         )
         total_ms = sum(i["end_ms"] - i["start_ms"] for i in intervals)
 
@@ -376,12 +450,13 @@ def create_correction(req: CorrectionRequest) -> dict:
         conn.execute(
             """
             INSERT INTO correction (
-                correction_no, cue_no, cue_id, new_text,
+                show_id, correction_no, cue_no, cue_id, new_text,
                 replaced_version_no, replaced_text, new_version_no,
                 seq, clock_ms, masked, total_displayed_ms, response_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                show_id,
                 correction_no,
                 cue_no,
                 cue["id"],
@@ -398,9 +473,10 @@ def create_correction(req: CorrectionRequest) -> dict:
         )
         for ordinal, iv in enumerate(intervals):
             conn.execute(
-                "INSERT INTO receipt_interval (correction_no, ordinal, start_ms, end_ms) "
-                "VALUES (?, ?, ?, ?)",
-                (correction_no, ordinal, iv["start_ms"], iv["end_ms"]),
+                "INSERT INTO receipt_interval "
+                "(show_id, correction_no, ordinal, start_ms, end_ms) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (show_id, correction_no, ordinal, iv["start_ms"], iv["end_ms"]),
             )
         conn.execute(
             "INSERT INTO cue_version (cue_id, version_no, text, correction_no, seq) "
@@ -414,43 +490,41 @@ def create_correction(req: CorrectionRequest) -> dict:
 
 
 def get_correction(correction_no: str) -> dict:
-    conn = connect()
-    try:
+    with read_tx() as conn:
+        show = _active_show(conn)
         row = conn.execute(
-            "SELECT response_json FROM correction WHERE correction_no = ?",
-            (correction_no,),
+            "SELECT response_json FROM correction WHERE show_id = ? AND correction_no = ?",
+            (show["id"], correction_no),
         ).fetchone()
         if row is None:
             raise HTTPException(
                 status_code=404, detail=f"更正号不存在: {correction_no}"
             )
         return json.loads(row["response_json"])
-    finally:
-        conn.close()
 
 
 def list_corrections() -> list[dict]:
-    conn = connect()
-    try:
+    with read_tx() as conn:
+        show = _active_show(conn)
         rows = conn.execute(
-            "SELECT response_json FROM correction ORDER BY seq, rowid"
+            "SELECT response_json FROM correction WHERE show_id = ? ORDER BY seq, rowid",
+            (show["id"],),
         ).fetchall()
         return [json.loads(r["response_json"]) for r in rows]
-    finally:
-        conn.close()
 
 
 def state_view() -> dict:
-    conn = connect()
-    try:
+    with read_tx() as conn:
+        show = _active_show(conn)
         state = _state(conn)
         clock = int(state["clock_ms"])
         masked = bool(state["masked"])
         open_mask = conn.execute(
-            "SELECT start_ms FROM mask_interval WHERE end_ms IS NULL "
-            "ORDER BY id DESC LIMIT 1"
+            "SELECT start_ms FROM mask_interval "
+            "WHERE show_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1",
+            (show["id"],),
         ).fetchone()
-        screen_cue = timeline.current_screen(conn, clock, masked)
+        screen_cue = timeline.current_screen(conn, int(show["id"]), clock, masked)
         return {
             "clock_ms": clock,
             "masked": masked,
@@ -462,21 +536,17 @@ def state_view() -> dict:
             ),
             "screen": {"clock_ms": clock, "masked": masked, "cue": screen_cue},
         }
-    finally:
-        conn.close()
 
 
 def timeline_view() -> dict:
-    conn = connect()
-    try:
+    with read_tx() as conn:
+        show = _active_show(conn)
         state = _state(conn)
         return {
             "clock_ms": int(state["clock_ms"]),
             "masked": bool(state["masked"]),
-            "pieces": timeline.build_timeline_pieces(conn),
+            "pieces": timeline.build_timeline_pieces(conn, int(show["id"])),
         }
-    finally:
-        conn.close()
 
 
 def reset_all() -> dict:
@@ -488,14 +558,54 @@ def reset_all() -> dict:
 
 
 def seed_demo() -> dict:
-    """重置并载入 /docs 演示剧本：遮屏跨句 + 恢复后改词所需的 5 条字幕。"""
-    from .seed import DEMO_CUES, DEMO_CORRECTION_NO, DEMO_CUE_NO
+    """原子换场：新建独立场并备齐 5 条演示字幕，一步提交；失败则原场原样续播。
 
-    reset_all()
-    seeded = [create_cue(CueCreate(**cue)) for cue in DEMO_CUES]
-    return {
-        "reset": True,
-        "seeded": seeded,
-        "demo_correction_no": DEMO_CORRECTION_NO,
-        "demo_cue_no": DEMO_CUE_NO,
-    }
+    旧实现把“先重置全部数据、再逐条建字幕”拆成多个事务，中途撞车（例如另一位
+    操作者补录的字幕与剧本某句区间重叠）会留下唯一一条“残场”字幕、原场回单
+    也被清空，正是本次要修的问题。现在整个载入是单个事务，剧本在**独立的新场**
+    里建条（不与旧场字幕做区间校验）：提交前原场仍是 active 场，提交后新场同时
+    启用（时钟 0、解除遮屏、屏幕立刻是剧本第一句），旧场数据以 archived 场留在
+    库中但退出查询；任何一步失败都整笔回滚，原场继续播。
+
+    返回里的 ``switched`` 为 True 表示“当前视图已整体切到新剧本”，``reset``
+    仅为兼容旧响应保留、语义同 ``switched``（并非物理清空旧场数据）。
+    """
+    from .seed import DEMO_CORRECTION_NO, DEMO_CUE_NO, DEMO_CUES
+
+    with write_tx() as conn:
+        show_id = conn.execute(
+            "INSERT INTO show (show_no, state, created_seq) VALUES (?, 'loading', 0)",
+            (_next_show_no(conn),),
+        ).lastrowid
+        seeded = [
+            _cue_out(conn, _insert_cue(conn, int(show_id), CueCreate(**cue), reserve=False))
+            for cue in DEMO_CUES
+        ]
+
+        last_seq = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS s FROM op_event WHERE show_id = ?",
+                (show_id,),
+            ).fetchone()["s"]
+        )
+        conn.execute(
+            "UPDATE show SET state = 'archived' WHERE state = 'active'"
+        )
+        conn.execute(
+            "UPDATE show SET state = 'active', activated_seq = ?, "
+            "activated_at = datetime('now','localtime') WHERE id = ?",
+            (last_seq, show_id),
+        )
+        # 换场提交的同一刻：时钟归零、解除遮屏——旧场字幕与回单也在此退出查询。
+        conn.execute(
+            "UPDATE runtime_state SET active_show_id = ?, clock_ms = 0, masked = 0, "
+            "updated_seq = ? WHERE id = 1",
+            (show_id, last_seq),
+        )
+        return {
+            "reset": True,
+            "switched": True,
+            "seeded": seeded,
+            "demo_correction_no": DEMO_CORRECTION_NO,
+            "demo_cue_no": DEMO_CUE_NO,
+        }

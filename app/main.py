@@ -49,10 +49,15 @@ API_DESCRIPTION = """
 - 更正与回单在同一事务保存；同一 `correction_no` 重报同一请求返回原回单
   （响应 `replayed=true`，并带 `X-Idempotent-Replay: 1` 头）；
   同号不同内容返回 409。
+- **换场是原子的**：`POST /api/demo/seed` 在同一个事务里备齐新剧本并启用。
+  新剧本备齐前，字幕 / 进度 / 回单查询与并发的推进、更正仍按**完整的原场**办理；
+  提交那一刻同时启用五条演示字幕、时钟归零、解除遮屏，旧场字幕与回单退出查询
+  （仍以归档场完整留在 SQLite 库中）。载入失败（如补录字幕与剧本撞车）整体回滚，
+  原场可继续播，已落库的推进 / 更正 / 回单原样保留。
 
 ## /docs 演示路径
 
-1. `POST /api/demo/seed` 一键载入演示字幕；
+1. `POST /api/demo/seed` 一键载入演示字幕（原子换场）；
 2. `POST /api/clock/advance` `{"to_ms": 2000}`；
 3. `POST /api/mask`；
 4. `POST /api/clock/advance` `{"to_ms": 12000}`（遮屏跨越多句，看 crossed.visible）；
@@ -61,6 +66,9 @@ API_DESCRIPTION = """
 7. `POST /api/corrections` 更正号 `CORR-DEMO-001`、编号 `3`、
    新文本“下面有请王教授上台发言。”——回单区间应为 `[{"start_ms":12000,"end_ms":13000}]`；
 8. 用同一更正号再发一次，验证返回原回单。
+9. 想验证换场：先建几条字幕并推进，再 `POST /api/demo/seed`——
+   `GET /api/state` 时钟归零、屏幕为剧本第一句，`GET /api/cues` 只剩 1..5，
+   旧回单从 `GET /api/corrections` 中消失。
 
 完整自动化核对见 `scripts/verify_http.py`。
 """
@@ -112,7 +120,7 @@ def health() -> dict:
 @app.post(
     "/api/reset",
     tags=["演示与运维"],
-    summary="清空全部数据并重建表（演示/自测用）",
+    summary="清空全部场次数据并重建表（演示/自测用，单事务完成）",
 )
 def reset() -> dict:
     return service.reset_all()
@@ -122,7 +130,7 @@ def reset() -> dict:
     "/api/demo/seed",
     response_model=SeedResponse,
     tags=["演示与运维"],
-    summary="一键载入 /docs 演示剧本（会先重置数据）",
+    summary="一键载入 /docs 演示剧本（原子换场：成功才启用新场，失败原场续播）",
 )
 def demo_seed() -> dict:
     return service.seed_demo()

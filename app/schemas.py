@@ -180,7 +180,12 @@ class TimelineResponse(BaseModel):
 
 
 class SeedResponse(BaseModel):
-    reset: bool
+    reset: bool = Field(
+        ..., description="兼容字段：为 true 表示当前视图已整体切到新剧本（旧场以归档场保留，非物理清空）"
+    )
+    switched: bool = Field(
+        ..., description="为 true 表示本次原子换场成功，新场已同时启用（时钟归零、解除遮屏）"
+    )
     seeded: list[CueOut]
     demo_correction_no: str
     demo_cue_no: str
